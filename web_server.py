@@ -30,19 +30,30 @@ PORT = int(os.getenv("PORT") or os.getenv("VERIFY_WEB_PORT") or "10000")
 def load_db() -> dict:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     if not DB_PATH.exists():
-        DB_PATH.write_text(json.dumps({"users": {}}, ensure_ascii=False, indent=2), encoding="utf-8")
+        DB_PATH.write_text(
+            json.dumps({"users": {}, "role_id": ROLE_ID}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
     try:
         data = json.loads(DB_PATH.read_text(encoding="utf-8"))
         if isinstance(data, dict) and isinstance(data.get("users"), dict):
+            if "role_id" not in data:
+                data["role_id"] = ROLE_ID
             return data
     except Exception:
         pass
-    return {"users": {}}
+    return {"users": {}, "role_id": ROLE_ID}
 
 
 def save_db(data: dict) -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     DB_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def get_active_role_id(db: dict | None = None) -> str:
+    current_db = db if db is not None else load_db()
+    saved_role = str(current_db.get("role_id") or "").strip()
+    return saved_role or ROLE_ID
 
 
 def get_client_ip(request: web.Request) -> str:
@@ -188,8 +199,11 @@ async def handle_callback(request: web.Request) -> web.Response:
         created_str, days_ago = get_snowflake_info(user_id)
         now_str = datetime.now(tz=KST).strftime("%Y년 %m월 %d일 %H:%M:%S")
 
+        db = load_db()
+        active_role_id = get_active_role_id(db)
+
         join_status = "참가 성공/이미 서버에 있음 ✅"
-        role_status = "지급 완료 ✅" if ROLE_ID else "역할 ID 미설정 ⚠️"
+        role_status = f"지급 완료 ✅ (`<@&{active_role_id}>`)" if active_role_id else "역할 ID 미설정 ⚠️"
 
         if BOT_TOKEN and GUILD_ID:
             bot_headers = {"Authorization": f"Bot {BOT_TOKEN}", "Content-Type": "application/json"}
@@ -197,21 +211,20 @@ async def handle_callback(request: web.Request) -> web.Response:
             async with session.get(member_url, headers=bot_headers) as mem_resp:
                 if mem_resp.status == 404:
                     payload = {"access_token": access_token}
-                    if ROLE_ID:
-                        payload["roles"] = [str(ROLE_ID)]
+                    if active_role_id:
+                        payload["roles"] = [str(active_role_id)]
                     async with session.put(member_url, json=payload, headers=bot_headers) as put_resp:
                         if put_resp.status in (200, 201, 204):
                             join_status = "서버 자동 재참가 성공 ✅"
                         else:
                             join_status = f"자동 재참가 실패 ❌ ({put_resp.status})"
 
-            if ROLE_ID:
-                role_url = f"https://discord.com/api/v10/guilds/{GUILD_ID}/members/{user_id}/roles/{ROLE_ID}"
+            if active_role_id:
+                role_url = f"https://discord.com/api/v10/guilds/{GUILD_ID}/members/{user_id}/roles/{active_role_id}"
                 async with session.put(role_url, headers=bot_headers) as role_resp:
                     if role_resp.status not in (200, 204):
                         role_status = "지급 실패 ❌ (권한 부족 등)"
 
-        db = load_db()
         db["users"][user_id] = {
             "user_id": user_id,
             "username": username,
@@ -289,7 +302,22 @@ async def handle_api_users(request: web.Request) -> web.Response:
                 "has_token": bool(u.get("access_token")),
             }
         )
-    return web.json_response({"total": len(safe_users), "users": safe_users})
+    return web.json_response({"total": len(safe_users), "role_id": get_active_role_id(db), "users": safe_users})
+
+
+async def handle_api_set_role(request: web.Request) -> web.Response:
+    if not is_authorized(request):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+
+    new_role_id = str(body.get("role_id") or "").strip()
+    db = load_db()
+    db["role_id"] = new_role_id
+    save_db(db)
+    return web.json_response({"ok": True, "role_id": new_role_id})
 
 
 async def handle_api_recover(request: web.Request) -> web.Response:
@@ -305,6 +333,7 @@ async def handle_api_recover(request: web.Request) -> web.Response:
         return web.json_response({"error": "BOT_TOKEN 또는 guild_id가 없습니다."}, status=400)
 
     db = load_db()
+    active_role_id = get_active_role_id(db)
     session: ClientSession = request.app["http_session"]
     bot_headers = {"Authorization": f"Bot {BOT_TOKEN}", "Content-Type": "application/json"}
 
@@ -326,16 +355,16 @@ async def handle_api_recover(request: web.Request) -> web.Response:
             if mem_resp.status == 200:
                 already_count += 1
                 details.append(f"ℹ️ {name} (`{uid}`): 이미 서버에 있음")
-                if ROLE_ID:
+                if active_role_id:
                     await session.put(
-                        f"{member_url}/roles/{ROLE_ID}",
+                        f"{member_url}/roles/{active_role_id}",
                         headers=bot_headers,
                     )
                 continue
 
         payload: dict = {"access_token": token}
-        if ROLE_ID:
-            payload["roles"] = [str(ROLE_ID)]
+        if active_role_id:
+            payload["roles"] = [str(active_role_id)]
 
         async with session.put(member_url, json=payload, headers=bot_headers) as put_resp:
             if put_resp.status in (200, 201, 204):
@@ -348,6 +377,7 @@ async def handle_api_recover(request: web.Request) -> web.Response:
     return web.json_response(
         {
             "total": len(db["users"]),
+            "role_id": active_role_id,
             "success": success_count,
             "already": already_count,
             "failed": fail_count,
@@ -370,6 +400,7 @@ def create_app() -> web.Application:
     app.router.add_get("/auth", handle_auth)
     app.router.add_get("/callback", handle_callback)
     app.router.add_get("/api/verified-users", handle_api_users)
+    app.router.add_post("/api/set-role", handle_api_set_role)
     app.router.add_post("/api/recover", handle_api_recover)
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)
