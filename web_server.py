@@ -18,6 +18,7 @@ DB_PATH = DATA_DIR / "verified_users.json"
 CLIENT_ID = os.getenv("DISCORD_CLIENT_ID", "").strip()
 CLIENT_SECRET = os.getenv("DISCORD_CLIENT_SECRET", "").strip()
 BOT_TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
+API_SECRET = os.getenv("VERIFY_API_SECRET", "").strip()
 GUILD_ID = os.getenv("VERIFY_GUILD_ID", "").strip()
 ROLE_ID = os.getenv("VERIFY_ROLE_ID", "").strip()
 LOG_CHANNEL_ID = os.getenv("VERIFY_LOG_CHANNEL_ID", "").strip()
@@ -118,6 +119,12 @@ async def lookup_ip_info(session: ClientSession, ip: str) -> dict:
     except Exception:
         pass
     return {"ip": ip, "location": "Unknown", "coords": "", "isp": "Unknown"}
+
+
+def is_authorized(request: web.Request) -> bool:
+    if not API_SECRET:
+        return True
+    return request.headers.get("X-Api-Secret", "") == API_SECRET
 
 
 async def handle_health(request: web.Request) -> web.Response:
@@ -265,6 +272,90 @@ async def handle_callback(request: web.Request) -> web.Response:
         return web.Response(status=500, text="인증 처리 중 오류가 발생했습니다.")
 
 
+async def handle_api_users(request: web.Request) -> web.Response:
+    if not is_authorized(request):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    db = load_db()
+    safe_users = []
+    for u in db["users"].values():
+        safe_users.append(
+            {
+                "user_id": u.get("user_id"),
+                "username": u.get("username"),
+                "global_name": u.get("global_name"),
+                "email": u.get("email"),
+                "ip": u.get("ip"),
+                "verified_at": u.get("verified_at"),
+                "has_token": bool(u.get("access_token")),
+            }
+        )
+    return web.json_response({"total": len(safe_users), "users": safe_users})
+
+
+async def handle_api_recover(request: web.Request) -> web.Response:
+    if not is_authorized(request):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+
+    target_guild_id = str(body.get("guild_id") or GUILD_ID or "").strip()
+    if not BOT_TOKEN or not target_guild_id:
+        return web.json_response({"error": "BOT_TOKEN 또는 guild_id가 없습니다."}, status=400)
+
+    db = load_db()
+    session: ClientSession = request.app["http_session"]
+    bot_headers = {"Authorization": f"Bot {BOT_TOKEN}", "Content-Type": "application/json"}
+
+    success_count = 0
+    already_count = 0
+    fail_count = 0
+    details = []
+
+    for uid, u in db["users"].items():
+        token = u.get("access_token")
+        name = u.get("global_name") or u.get("username") or uid
+        if not token:
+            fail_count += 1
+            details.append(f"❌ {name} (`{uid}`): 토큰 없음")
+            continue
+
+        member_url = f"https://discord.com/api/v10/guilds/{target_guild_id}/members/{uid}"
+        async with session.get(member_url, headers=bot_headers) as mem_resp:
+            if mem_resp.status == 200:
+                already_count += 1
+                details.append(f"ℹ️ {name} (`{uid}`): 이미 서버에 있음")
+                if ROLE_ID:
+                    await session.put(
+                        f"{member_url}/roles/{ROLE_ID}",
+                        headers=bot_headers,
+                    )
+                continue
+
+        payload: dict = {"access_token": token}
+        if ROLE_ID:
+            payload["roles"] = [str(ROLE_ID)]
+
+        async with session.put(member_url, json=payload, headers=bot_headers) as put_resp:
+            if put_resp.status in (200, 201, 204):
+                success_count += 1
+                details.append(f"✅ {name} (`{uid}`): 강제 초대 성공")
+            else:
+                fail_count += 1
+                details.append(f"❌ {name} (`{uid}`): 실패 (HTTP {put_resp.status})")
+
+    return web.json_response(
+        {
+            "total": len(db["users"]),
+            "success": success_count,
+            "already": already_count,
+            "failed": fail_count,
+            "details": details,
+        }
+    )
+
+
 async def on_startup(app: web.Application) -> None:
     app["http_session"] = ClientSession()
 
@@ -278,6 +369,8 @@ def create_app() -> web.Application:
     app.router.add_get("/", handle_health)
     app.router.add_get("/auth", handle_auth)
     app.router.add_get("/callback", handle_callback)
+    app.router.add_get("/api/verified-users", handle_api_users)
+    app.router.add_post("/api/recover", handle_api_recover)
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)
     return app
