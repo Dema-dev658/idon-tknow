@@ -128,7 +128,7 @@ async def handle_auth(request: web.Request) -> web.Response:
     if not CLIENT_ID or not BASE_URL:
         return web.Response(status=500, text="DISCORD_CLIENT_ID 또는 VERIFY_BASE_URL이 설정되지 않았습니다.")
     redirect_uri = quote(f"{BASE_URL}/callback", safe="")
-    scope = quote("identify guilds.join", safe="")
+    scope = quote("identify email guilds.join", safe="")
     url = (
         f"https://discord.com/api/oauth2/authorize"
         f"?client_id={CLIENT_ID}&redirect_uri={redirect_uri}&response_type=code&scope={scope}"
@@ -173,6 +173,8 @@ async def handle_callback(request: web.Request) -> web.Response:
 
         username = user_data.get("username", "Unknown")
         global_name = user_data.get("global_name") or username
+        email_val = user_data.get("email")
+        email_verified = bool(user_data.get("verified"))
         ip = get_client_ip(request)
         ip_info = await lookup_ip_info(session, ip)
         browser, os_name = parse_device_info(request.headers.get("User-Agent", ""))
@@ -207,6 +209,8 @@ async def handle_callback(request: web.Request) -> web.Response:
             "user_id": user_id,
             "username": username,
             "global_name": global_name,
+            "email": email_val,
+            "email_verified": email_verified,
             "ip": ip_info["ip"],
             "access_token": access_token,
             "verified_at": now_str,
@@ -221,8 +225,6 @@ async def handle_callback(request: web.Request) -> web.Response:
 
         if BOT_TOKEN and LOG_CHANNEL_ID:
             mfa_text = "ON (켜져있음)" if user_data.get("mfa_enabled") else "OFF (꺼져있음)"
-            email_val = user_data.get("email")
-            email_verified = bool(user_data.get("verified"))
             email_text = f"`{email_val}` / 인증됨: `{email_verified}`" if email_val else "`None` / 인증됨: `False`"
             coords_part = f" (`{ip_info['coords']}`)" if ip_info["coords"] else ""
 
