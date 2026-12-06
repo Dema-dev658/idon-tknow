@@ -22,8 +22,8 @@ GUILD_ID = os.getenv("VERIFY_GUILD_ID", "").strip()
 ROLE_ID = os.getenv("VERIFY_ROLE_ID", "").strip()
 LOG_CHANNEL_ID = os.getenv("VERIFY_LOG_CHANNEL_ID", "").strip()
 BASE_URL = os.getenv("VERIFY_BASE_URL", "").strip().rstrip("/")
-HOST = os.getenv("VERIFY_WEB_HOST", "0.0.0.0").strip()
-PORT = int(os.getenv("PORT") or os.getenv("VERIFY_WEB_PORT") or "3000")
+HOST = "0.0.0.0"
+PORT = int(os.getenv("PORT") or os.getenv("VERIFY_WEB_PORT") or "10000")
 
 
 def load_db() -> dict:
