@@ -242,7 +242,7 @@ async def handle_callback(request: web.Request) -> web.Response:
                 "title": f"✅ @{username} 님이 인증을 완료했습니다.",
                 "description": description,
                 "color": 0x2ECC71,
-                "footer": {"text": f"WIA RESTORE • {now_str}"},
+                "footer": {"text": f"크림치즈 상점 • {now_str}"},
             }
 
             form = FormData()
