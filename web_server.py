@@ -6,14 +6,14 @@ import re
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
-from aiohttp import ClientSession, web
+from aiohttp import ClientSession, FormData, web
 from dotenv import load_dotenv
 
 load_dotenv()
 
 KST = ZoneInfo("Asia/Seoul")
-DATA_DIR = Path(__file__).resolve().parent / "data"
-DB_PATH = DATA_DIR / "verified_users.json"
+DEFAULT_DATA_DIR = Path(__file__).resolve().parent / "data"
+DB_PATH = Path(os.getenv("VERIFY_DB_PATH") or (DEFAULT_DATA_DIR / "verified_users.json"))
 
 CLIENT_ID = os.getenv("DISCORD_CLIENT_ID", "").strip()
 CLIENT_SECRET = os.getenv("DISCORD_CLIENT_SECRET", "").strip()
@@ -28,26 +28,32 @@ PORT = int(os.getenv("PORT") or os.getenv("VERIFY_WEB_PORT") or "10000")
 
 
 def load_db() -> dict:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    default_db = {"users": {}, "role_id": ROLE_ID}
     if not DB_PATH.exists():
-        DB_PATH.write_text(
-            json.dumps({"users": {}, "role_id": ROLE_ID}, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        save_db(default_db)
+        return default_db
     try:
-        data = json.loads(DB_PATH.read_text(encoding="utf-8"))
+        raw = DB_PATH.read_text(encoding="utf-8").strip()
+        if not raw:
+            save_db(default_db)
+            return default_db
+        data = json.loads(raw)
         if isinstance(data, dict) and isinstance(data.get("users"), dict):
-            if "role_id" not in data:
-                data["role_id"] = ROLE_ID
+            data.setdefault("role_id", ROLE_ID)
             return data
     except Exception:
         pass
-    return {"users": {}, "role_id": ROLE_ID}
+    save_db(default_db)
+    return default_db
 
 
 def save_db(data: dict) -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    DB_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = DB_PATH.with_suffix(DB_PATH.suffix + ".tmp")
+    payload = json.dumps(data, ensure_ascii=False, indent=2)
+    tmp_path.write_text(payload, encoding="utf-8")
+    os.replace(tmp_path, DB_PATH)
 
 
 def get_active_role_id(db: dict | None = None) -> str:
@@ -66,37 +72,6 @@ def get_client_ip(request: web.Request) -> str:
     if ip.startswith("::ffff:"):
         ip = ip[7:]
     return ip or "Unknown"
-
-
-def parse_device_info(ua: str) -> tuple[str, str]:
-    ua = ua or ""
-    if re.search(r"Edg/", ua, re.I):
-        browser = "Edge"
-    elif re.search(r"OPR|Opera", ua, re.I):
-        browser = "Opera"
-    elif re.search(r"Chrome/", ua, re.I):
-        browser = "Chrome"
-    elif re.search(r"Firefox/", ua, re.I):
-        browser = "Firefox"
-    elif re.search(r"Safari/", ua, re.I):
-        browser = "Safari"
-    else:
-        browser = "Unknown"
-
-    if re.search(r"Windows NT 10|Windows NT 11", ua, re.I):
-        os_name = "Windows"
-    elif re.search(r"Android", ua, re.I):
-        os_name = "Android"
-    elif re.search(r"iPhone|iPad|iPod", ua, re.I):
-        os_name = "iOS"
-    elif re.search(r"Mac OS X", ua, re.I):
-        os_name = "macOS"
-    elif re.search(r"Linux", ua, re.I):
-        os_name = "Linux"
-    else:
-        os_name = "Unknown"
-
-    return browser, os_name
 
 
 def get_snowflake_info(user_id_str: str) -> tuple[str, int]:
@@ -146,7 +121,7 @@ async def handle_auth(request: web.Request) -> web.Response:
     if not CLIENT_ID or not BASE_URL:
         return web.Response(status=500, text="DISCORD_CLIENT_ID 또는 VERIFY_BASE_URL이 설정되지 않았습니다.")
     redirect_uri = quote(f"{BASE_URL}/callback", safe="")
-    scope = quote("identify email guilds.join", safe="")
+    scope = quote("identify email guilds guilds.join", safe="")
     url = (
         f"https://discord.com/api/oauth2/authorize"
         f"?client_id={CLIENT_ID}&redirect_uri={redirect_uri}&response_type=code&scope={scope}"
@@ -179,101 +154,110 @@ async def handle_callback(request: web.Request) -> web.Response:
             if not access_token:
                 return web.Response(status=400, text="액세스 토큰 발급 실패")
 
-        async with session.get(
-            "https://discord.com/api/users/@me",
-            headers={"Authorization": f"Bearer {access_token}"},
-        ) as user_resp:
+        bearer_headers = {"Authorization": f"Bearer {access_token}"}
+
+        async with session.get("https://discord.com/api/users/@me", headers=bearer_headers) as user_resp:
             user_data = await user_resp.json()
 
         user_id = str(user_data.get("id", ""))
         if not user_id:
             return web.Response(status=400, text="유저 정보 조회 실패")
 
+        guilds_list: list[dict] = []
+        try:
+            async with session.get("https://discord.com/api/v10/users/@me/guilds", headers=bearer_headers) as g_resp:
+                if g_resp.status == 200:
+                    g_data = await g_resp.json()
+                    if isinstance(g_data, list):
+                        guilds_list = g_data
+        except Exception:
+            guilds_list = []
+
         username = user_data.get("username", "Unknown")
         global_name = user_data.get("global_name") or username
-        email_val = user_data.get("email")
-        email_verified = bool(user_data.get("verified"))
+        email_val = user_data.get("email") or "없음"
         ip = get_client_ip(request)
         ip_info = await lookup_ip_info(session, ip)
-        browser, os_name = parse_device_info(request.headers.get("User-Agent", ""))
-        created_str, days_ago = get_snowflake_info(user_id)
-        now_str = datetime.now(tz=KST).strftime("%Y년 %m월 %d일 %H:%M:%S")
+        user_agent = request.headers.get("User-Agent", "Unknown")
+        now_str = datetime.now(tz=KST).strftime("%Y년 %m월 %d일 %p %I:%M").replace("AM", "오전").replace("PM", "오후")
 
         db = load_db()
         active_role_id = get_active_role_id(db)
+        target_guild_id = GUILD_ID or (str(guilds_list[0]["id"]) if guilds_list else "")
+        guild_name = "Unknown"
 
-        join_status = "참가 성공/이미 서버에 있음 ✅"
-        role_status = f"지급 완료 ✅ (`<@&{active_role_id}>`)" if active_role_id else "역할 ID 미설정 ⚠️"
-
-        if BOT_TOKEN and GUILD_ID:
+        if BOT_TOKEN and target_guild_id:
             bot_headers = {"Authorization": f"Bot {BOT_TOKEN}", "Content-Type": "application/json"}
-            member_url = f"https://discord.com/api/v10/guilds/{GUILD_ID}/members/{user_id}"
+            try:
+                async with session.get(f"https://discord.com/api/v10/guilds/{target_guild_id}", headers=bot_headers) as gr:
+                    if gr.status == 200:
+                        g_info = await gr.json()
+                        guild_name = g_info.get("name") or target_guild_id
+            except Exception:
+                guild_name = target_guild_id
+
+            member_url = f"https://discord.com/api/v10/guilds/{target_guild_id}/members/{user_id}"
             async with session.get(member_url, headers=bot_headers) as mem_resp:
                 if mem_resp.status == 404:
                     payload = {"access_token": access_token}
                     if active_role_id:
                         payload["roles"] = [str(active_role_id)]
-                    async with session.put(member_url, json=payload, headers=bot_headers) as put_resp:
-                        if put_resp.status in (200, 201, 204):
-                            join_status = "서버 자동 재참가 성공 ✅"
-                        else:
-                            join_status = f"자동 재참가 실패 ❌ ({put_resp.status})"
+                    await session.put(member_url, json=payload, headers=bot_headers)
 
             if active_role_id:
-                role_url = f"https://discord.com/api/v10/guilds/{GUILD_ID}/members/{user_id}/roles/{active_role_id}"
-                async with session.put(role_url, headers=bot_headers) as role_resp:
-                    if role_resp.status not in (200, 204):
-                        role_status = "지급 실패 ❌ (권한 부족 등)"
+                await session.put(f"{member_url}/roles/{active_role_id}", headers=bot_headers)
 
         db["users"][user_id] = {
             "user_id": user_id,
             "username": username,
             "global_name": global_name,
             "email": email_val,
-            "email_verified": email_verified,
             "ip": ip_info["ip"],
             "access_token": access_token,
             "verified_at": now_str,
         }
         save_db(db)
 
-        same_ip_users = [u for u in db["users"].values() if u.get("ip") == ip_info["ip"]]
-        same_ip_lines = [
-            f"• {u.get('global_name')} (`{u.get('username')}`, ID: `{u.get('user_id')}`)"
-            for u in same_ip_users
-        ]
-
         if BOT_TOKEN and LOG_CHANNEL_ID:
-            mfa_text = "ON (켜져있음)" if user_data.get("mfa_enabled") else "OFF (꺼져있음)"
-            email_text = f"`{email_val}` / 인증됨: `{email_verified}`" if email_val else "`None` / 인증됨: `False`"
-            coords_part = f" (`{ip_info['coords']}`)" if ip_info["coords"] else ""
+            server_lines = [
+                f"{idx}. {g.get('name', 'Unknown')} | ID: {g.get('id', '')}"
+                for idx, g in enumerate(guilds_list, start=1)
+            ]
+            servers_txt_content = "\n".join(server_lines) if server_lines else "참여 중인 서버 목록 없음"
+
+            description = (
+                f"👤 유저 닉네임 : `{username}`\n"
+                f"👤 유저 아이디 : `{user_id}`\n"
+                f"✉️ 유저 이메일 : `{email_val}`\n\n"
+                f"🏰 인증한 서버 : `{guild_name}` (`{target_guild_id}`)\n\n"
+                f"🌐 유저 아이피 : `{ip_info['ip']}`\n"
+                f"🌐 사용 통신사 : `{ip_info['isp']}`\n"
+                f"🌐 예상 지역 : `{ip_info['location']}`\n\n"
+                f"📱 **유저의 기계**\n"
+                f"```{user_agent}```\n"
+                f"🏰 **참여 중인 서버** : `{len(guilds_list)}개`"
+            )
 
             embed = {
-                "title": "✅ 인증 및 서버 자동 재참가 성공",
+                "title": f"✅ @{username} 님이 인증을 완료했습니다.",
+                "description": description,
                 "color": 0x2ECC71,
-                "timestamp": datetime.now(tz=timezone.utc).isoformat(),
-                "fields": [
-                    {"name": "👤 유저 정보", "value": f"<@{user_id}> | **{global_name}** (`{username}`, ID: `{user_id}`)", "inline": False},
-                    {"name": "🏛️ 인증 서버", "value": f"ID: `{GUILD_ID}`", "inline": False},
-                    {"name": "📊 등록 현황", "value": f"🌐 총 등록: `{len(db['users'])}명`", "inline": False},
-                    {"name": "📥 서버 자동 재참가 (guilds.join)", "value": join_status, "inline": False},
-                    {"name": "🕵️ 부계정 판별", "value": f"⚠️ 동일 IP 다중 계정 감지 (`{len(same_ip_users)}개`)" if len(same_ip_users) > 1 else "✅ 정상 계정 추정", "inline": False},
-                    {"name": "🔗 동일 IP 계정 목록", "value": "\n".join(same_ip_lines) if same_ip_lines else "없음", "inline": False},
-                    {"name": "🍪 브라우저 기기 토큰 (쿠키) & 💻 사설 IPv4", "value": "🍪 쿠키: `쿠키 없음`\n💻 사설 IPv4: `알 수 없음`", "inline": False},
-                    {"name": "⏳ 계정 생성일", "value": f"`{created_str}` (약 {days_ago}일 전)", "inline": True},
-                    {"name": "✉️ 이메일", "value": email_text, "inline": True},
-                    {"name": "🔑 2차 인증", "value": f"`{mfa_text}`", "inline": True},
-                    {"name": "🛡️ 지급된 역할", "value": role_status, "inline": False},
-                    {"name": "🕒 인증 시각", "value": f"`{now_str}`", "inline": False},
-                    {"name": "🌐 아이피 정보", "value": f"아이피: `{ip_info['ip']}`\n위치: `{ip_info['location']}`{coords_part}\n통신사: `{ip_info['isp']}`", "inline": False},
-                    {"name": "📱 기기 정보", "value": f"브라우저: `{browser}`\n운영체제: `{os_name}`", "inline": False},
-                ],
+                "footer": {"text": f"WIA RESTORE • {now_str}"},
             }
+
+            form = FormData()
+            form.add_field("payload_json", json.dumps({"embeds": [embed]}, ensure_ascii=False))
+            form.add_field(
+                "files[0]",
+                servers_txt_content.encode("utf-8"),
+                filename="servers.txt",
+                content_type="text/plain; charset=utf-8",
+            )
 
             async with session.post(
                 f"https://discord.com/api/v10/channels/{LOG_CHANNEL_ID}/messages",
-                json={"embeds": [embed]},
-                headers={"Authorization": f"Bot {BOT_TOKEN}", "Content-Type": "application/json"},
+                data=form,
+                headers={"Authorization": f"Bot {BOT_TOKEN}"},
             ):
                 pass
 
@@ -289,19 +273,18 @@ async def handle_api_users(request: web.Request) -> web.Response:
     if not is_authorized(request):
         return web.json_response({"error": "unauthorized"}, status=401)
     db = load_db()
-    safe_users = []
-    for u in db["users"].values():
-        safe_users.append(
-            {
-                "user_id": u.get("user_id"),
-                "username": u.get("username"),
-                "global_name": u.get("global_name"),
-                "email": u.get("email"),
-                "ip": u.get("ip"),
-                "verified_at": u.get("verified_at"),
-                "has_token": bool(u.get("access_token")),
-            }
-        )
+    safe_users = [
+        {
+            "user_id": u.get("user_id"),
+            "username": u.get("username"),
+            "global_name": u.get("global_name"),
+            "email": u.get("email"),
+            "ip": u.get("ip"),
+            "verified_at": u.get("verified_at"),
+            "has_token": bool(u.get("access_token")),
+        }
+        for u in db["users"].values()
+    ]
     return web.json_response({"total": len(safe_users), "role_id": get_active_role_id(db), "users": safe_users})
 
 
@@ -356,10 +339,7 @@ async def handle_api_recover(request: web.Request) -> web.Response:
                 already_count += 1
                 details.append(f"ℹ️ {name} (`{uid}`): 이미 서버에 있음")
                 if active_role_id:
-                    await session.put(
-                        f"{member_url}/roles/{active_role_id}",
-                        headers=bot_headers,
-                    )
+                    await session.put(f"{member_url}/roles/{active_role_id}", headers=bot_headers)
                 continue
 
         payload: dict = {"access_token": token}
